@@ -1,0 +1,8 @@
+data/
+multifractal.ipynb
+output/
+time_irrev_turbulence.egg-info/
+src/
+**/__pycache__/
+README.md
+docs/

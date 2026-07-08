@@ -1,0 +1,159 @@
+"""
+04_precipitation_analysis.py
+-----------------------------
+Irreversibility analysis for ARPAV 5-minute precipitation data
+(Veneto region, Italy).
+
+Pipeline
+--------
+1. Load station metadata and integral-scale parameters.
+2. For each station (parallelised with joblib):
+   a. Read precipitation time series.
+   b. Normalise to zero-mean, unit-variance.
+   c. Compute irreversibility metrics using the modified (intermittent) estimators.
+   d. Save result JSON.
+3. Repeat with randomly permuted series (reversible reference).
+
+Output
+------
+``output/time_reversibility/{station_id}_results.json``
+``output/time_reversibility/{station_id}_perm_results.json``
+
+Usage
+-----
+    python scripts/04_precipitation_analysis.py [--n-jobs N]
+"""
+
+# %%
+from __future__ import annotations
+
+import argparse
+import multiprocessing
+import os
+from pathlib import Path
+import shutil
+import logging
+
+import numpy as np
+import pandas as pd
+from joblib import Parallel, delayed
+
+from time_irrev.config import DELTA_T_PRCP, OUTPUT_DIR
+from time_irrev.irreversibility import irreversibility_analysis
+from time_irrev.io import save_results, load_results
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# %%
+# ---------------------------------------------------------------------------
+# Paths and metadata
+# ---------------------------------------------------------------------------
+RUN_ANALYSIS = True  # If False, load previously saved results
+
+DATA_DIR = Path("../data/filled_sampling")
+META_CSV = Path("../data/gt_30y_lt_1perc_missing.csv")
+LPARAMS_CSV = Path("../data/lparams.csv")
+
+STATIONS_TO_REMOVE = ["096_RO_Ba", "112_RO_Ro"]
+
+IRREV_SAVEDIR = OUTPUT_DIR / "precip_irrev/"
+if RUN_ANALYSIS:
+    shutil.rmtree(IRREV_SAVEDIR, ignore_errors=True)
+    IRREV_SAVEDIR.mkdir(parents=True)
+
+
+np.random.seed(0)  # reproducibility
+
+
+# # %%
+# # ---------------------------------------------------------------------------
+# # Single-station worker
+# # ---------------------------------------------------------------------------
+# def load_station_data(station_id: str) -> pd.DataFrame:
+# """
+# Load precipitation time series for a given station.
+
+# Returns a DataFrame with datetime index and column "PRCP".
+# """
+# df = pd.read_csv(
+# DATA_DIR / f"{station_id}.csv",
+# parse_dates=["datetime"],
+# index_col="datetime",
+# )
+# return df[["PRCP"]]
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+# %%
+if __name__ == "__main__":
+    # %%
+    stations_df = (
+        pd.read_csv(META_CSV)
+        .set_index("station_id")
+        .drop(STATIONS_TO_REMOVE, errors="ignore")
+        .reset_index()
+    )
+    lparams = pd.read_csv(LPARAMS_CSV).set_index("station_id")
+    stations_group = lparams["Elv"].gt(250).map({True: "HE", False: "LE"}).to_dict()
+
+    station_ids = stations_df["station_id"].tolist()
+
+    if RUN_ANALYSIS:
+        # TODO: Set the integral scale of precipitation to the one from lorentzian fit instead of ACF. Add calculation and plot here.
+        results = irreversibility_analysis(
+            run_ids=station_ids,
+            delta_t=DELTA_T_PRCP,
+            load_run=lambda station_id: pd.read_csv(
+                DATA_DIR / f"{station_id}.csv",
+                parse_dates=["datetime"],
+                index_col="datetime",
+            ),
+            analysis_vars=["PRCP"],
+        )
+
+        for station_id, result in zip(station_ids, results):
+            if result is not None:
+                save_results(
+                    IRREV_SAVEDIR,
+                    result,
+                    station_id,
+                    fname_template="{station_id}_results.json",
+                )
+
+        logger.info("Analysis complete.")
+
+    else:
+        logger.info("Loading previously saved results.")
+        results = []
+        for station_id in station_ids:
+            try:
+                result = load_results(
+                    IRREV_SAVEDIR,
+                    station_id,
+                    fname_template="{station_id}_results.json",
+                )
+                results.append(result)
+            except FileNotFoundError:
+                logger.warning(f"Results file not found for station {station_id}.")
+                results.append(None)
+
+    # %%
+    fig, _ = plot_irreversibility_multiscale(
+        results,
+        delta_t=DELTA_T_PRCP,
+        metrics=["skewness", "rev_coeff", "kl_div", "hellinger"],
+        scale_range=(0.05, 10),
+        ncols=2,
+        band="ci",
+        stations_group=stations_group,
+        # figsize=(10, 4),
+        fname="PRCP_irrev",
+    )
+
+# %%
