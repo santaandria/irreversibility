@@ -27,9 +27,6 @@ Usage
 # %%
 from __future__ import annotations
 
-import argparse
-import multiprocessing
-import os
 from pathlib import Path
 import shutil
 import logging
@@ -40,6 +37,7 @@ from joblib import Parallel, delayed
 
 from time_irrev.config import DELTA_T_PRCP, OUTPUT_DIR
 from time_irrev.irreversibility import irreversibility_analysis
+from time_irrev.plotting import plot_irreversibility_multiscale
 from time_irrev.io import save_results, load_results
 
 logging.basicConfig(
@@ -52,7 +50,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Paths and metadata
 # ---------------------------------------------------------------------------
-RUN_ANALYSIS = True  # If False, load previously saved results
+RUN_ANALYSIS = False  # If False, load previously saved results
 
 DATA_DIR = Path("../data/filled_sampling")
 META_CSV = Path("../data/gt_30y_lt_1perc_missing.csv")

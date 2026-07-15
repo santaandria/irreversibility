@@ -4,5 +4,6 @@ output/
 time_irrev_turbulence.egg-info/
 src/
 **/__pycache__/
+notebooks/
 README.md
 docs/
