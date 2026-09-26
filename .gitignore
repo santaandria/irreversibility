@@ -1,9 +1,6 @@
 data/
-multifractal.ipynb
-output/
+output/precip_irrev
 time_irrev_turbulence.egg-info/
-src/
 **/__pycache__/
-notebooks/
 README.md
 docs/
