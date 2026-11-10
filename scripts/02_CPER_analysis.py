@@ -1,23 +1,21 @@
 """
-04_SL_analysis.py
+01_CPER_analysis.py
 -------------------------------
-Irreversibility analysis for the grass-site surface-layer dataset
-(Zorzetto et al., PRF 2018).
+Irreversibility analysis for the near-neutral (slightly unstable) runs from the CPER NEON dataset
 
 Pipeline
 --------
-1. Load pre-selected 30-min near-neutral runs (from ``03_SL_select_runs.py``).
+1. Load pre-selected 30-min near-neutral (slightly unstable) runs (from ``01_CPER_select_runs.py``).
 2. Normalise each variable to zero-mean, unit-variance.
 3. Compute ACF and integral scale.
-4. Compute irreversibility metrics for ur, w, T, Q_corr.
+4. Compute irreversibility metrics for ur, w, T, q.
 5. Repeat on a randomly permuted copy of T to establish a reversible reference.
 6. Plot and save ensemble figure.
 
 Output
 ------
-``output/time_reversibility/SL_irrev.pdf``
+``output/time_reversibility/CPER_irrev.pdf``
 """
-
 # %%
 from __future__ import annotations
 
@@ -27,7 +25,6 @@ import logging
 import numpy as np
 import pandas as pd
 
-from time_irrev.config import DELTA_T_SL, OUTPUT_DIR
 from time_irrev.irreversibility import irreversibility_analysis
 from time_irrev.plotting import plot_irreversibility_multiscale
 from time_irrev.mplstyle import apply_style
@@ -38,6 +35,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+OUTPUT_DIR = Path("output/time_reversibility")
+DELTA_T = 1/20
 
 apply_style()
 np.random.seed(0)  # For reproducibility of T permutation
@@ -46,11 +45,10 @@ np.random.seed(0)  # For reproducibility of T permutation
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-RUN_LIST_FILE = OUTPUT_DIR / "SL_runs_summary.txt"
-RUN_SAVEDIR = Path("./data/turbulence/SL_30min_processed/")
+RUN_LIST_FILE = OUTPUT_DIR / "CPER_runs_summary.txt"
+RUN_SAVEDIR = Path("./data/turbulence/CPER_30min_processed/")
 
-ANALYSIS_VARS = ["ur", "w", "T"]
-
+ANALYSIS_VARS = ["ur", "w", "T", "q"]
 
 # %%
 # ---------------------------------------------------------------------------
@@ -67,13 +65,12 @@ def load_run(run_id: str) -> pd.DataFrame:
         raise FileNotFoundError(f"Run file {fname} not found.")
     return pd.read_parquet(fname)
 
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 # %%
 if __name__ == "__main__":
-    #  %%
+    # %%
     logger.info(f"Loading run list from: {RUN_LIST_FILE}")
 
     if not RUN_LIST_FILE.exists():
@@ -84,23 +81,39 @@ if __name__ == "__main__":
     summary = pd.read_csv(RUN_LIST_FILE, sep="\t", index_col="run_id")
     results = irreversibility_analysis(
         run_ids=list(summary.index),
-        delta_t=DELTA_T_SL,
+        delta_t=DELTA_T,
         analysis_vars=ANALYSIS_VARS,
         load_run=load_run,
+        log_grid=True
     )
     logger.info("Analysis complete.")
 
-    # %%
+    # %% (Ensemble mean diagnostic)
     fig, _ = plot_irreversibility_multiscale(
         results,
-        delta_t=DELTA_T_SL,
-        var_list=ANALYSIS_VARS + ["T_perm"],
+        delta_t=DELTA_T,
+        diag_var="w",
         metrics=["skewness", "rev_coeff", "kl_div", "hellinger"],
-        scale_range=(0.05, 10),
+        scale_range=(1e-2, 1e2),
         ncols=2,
         band="ci",
+        min_runs=20,
+        show_as_ensemble=True,
         # figsize=(10, 4),
-        fname="SL_irrev",
+        fname="CPER_irrev_w_diag",
     )
 
-# %%
+    # %%
+    fig, _ = plot_irreversibility_multiscale(
+    results,
+    delta_t=DELTA_T,
+    var_list=ANALYSIS_VARS + ["T_perm"],
+    metrics=["skewness", "rev_coeff", "kl_div", "hellinger"],
+    scale_range=(1e-2, 1e2),
+    ncols=2,
+    band="ci",
+    min_runs=20,
+    show_as_ensemble=True,
+    # figsize=(10, 4),
+    fname="CPER_irrev",
+    )

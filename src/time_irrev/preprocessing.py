@@ -19,18 +19,16 @@ from __future__ import annotations
 
 import warnings
 from typing import Union
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.fft import fft, fftfreq, ifft
-import os
-from pathlib import Path
-from tempfile import mkstemp
+
 
 # ---------------------------------------------------------------------------
 # Temporal grid utilities
 # ---------------------------------------------------------------------------
-
 
 def reindex_to_uniform_grid(df: pd.DataFrame, fsamp: str) -> pd.DataFrame:
     """
@@ -219,11 +217,96 @@ def rotate_to_mean_flow(df: pd.DataFrame) -> pd.DataFrame:
     df["vr"] = -np.sin(theta) * df["u"] + np.cos(theta) * df["v"]
     return df
 
+# ---------------------------------------------------------------------------
+# HPF NEON Dataset utilites
+# ---------------------------------------------------------------------------
+
+def calculate_specific_humidity(h2o_dry_mmol_mol):
+    epsilon = 0.62198
+    chi_d = h2o_dry_mmol_mol * 1e-3
+
+    r = epsilon * chi_d
+    q_kg_kg = r / (1.0 + r)
+    return 1000.0 * q_kg_kg # g/kg
+
+def load_neon_run(run_id: str, dir: str | Path) -> pd.DataFrame:
+    """Load one 20 Hz run written by neon_runs.py.
+
+    run_id   : e.g. "CPER_20240212T180000Z" (the manifest's run_id column)
+    year_dir : the "runs20hz/{SITE}/{YEAR}" folder
+    Returns a DataFrame indexed by UTC sample time ("time", tz-aware).
+    """
+    dir = Path(dir)
+    cols_rename = {'u_m_s':'u', 'v_m_s':'v', 'w_m_s':'w', 'sonic_temperature_K':'T'}
+
+    for ext in ("parquet", "csv"):              # two stat() calls, no file is opened
+        path = dir / f"{run_id}_20hz.{ext}"
+        if path.is_file():
+            break
+    else:
+        raise FileNotFoundError(f"no .parquet or .csv output for {run_id} in {dir}")
+
+    if ext == "parquet":
+        df = pd.read_parquet(path)            # index and dtypes stored in the file
+        
+    else:
+        df = pd.read_csv(path, index_col="time", float_precision="round_trip")
+        df.index = pd.to_datetime(df.index, format="%Y-%m-%dT%H:%M:%S.%fZ", utc=True)
+    df = df.rename(columns=cols_rename)
+    df["q"] = calculate_specific_humidity(df['h2o_dry_mmol_mol'])
+    
+    if df.attrs: # if high-pass filtered
+        df.attrs["raw_mean"] = {cols_rename.get(k, k): v for k, v in df.attrs["raw_mean"].items()}
+        df.attrs["raw_mean"]["q"] = calculate_specific_humidity(df.attrs["raw_mean"]["h2o_dry_mmol_mol"])
+        df.attrs["raw_mean"] = {
+            k: v
+            for k, v in df.attrs["raw_mean"].items()
+            if k in [*cols_rename.values(), "q"]
+        }
+    return df[[*cols_rename.values(), "q"]]
+
+
+def rotate_to_mean_flow_hpf(
+    df: pd.DataFrame,
+    *,
+    u_key: str = "u",
+    v_key: str = "v",
+) -> pd.DataFrame:
+    """
+    Rotate horizontal wind using unfiltered run means in df.attrs.
+
+    Adds:
+        ur: streamwise velocity
+        vr: cross-stream velocity
+
+    The supplied means must describe the same analysis run.
+    """
+    try:
+        mean_u = float(df.attrs["raw_mean"][u_key])
+        mean_v = float(df.attrs["raw_mean"][v_key])
+    except KeyError as exc:
+        raise KeyError(
+            f"Missing raw wind mean in metadata: {exc.args[0]!r}"
+        ) from exc
+
+    if not np.isfinite([mean_u, mean_v]).all():
+        raise ValueError("Raw wind means must be finite.")
+
+    if np.hypot(mean_u, mean_v) == 0:
+        raise ValueError("Mean wind direction is undefined.")
+
+    theta = np.arctan2(mean_v, mean_u)
+    c, s = np.cos(theta), np.sin(theta)
+
+    out = df.copy()
+    out["ur"] = c * df[u_key] + s * df[v_key]
+    out["vr"] = -s * df[u_key] + c * df[v_key]
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Spectral filtering
 # ---------------------------------------------------------------------------
-
 
 def high_pass_filter(
     signal: np.ndarray,
@@ -296,160 +379,3 @@ def apply_high_pass(
             cutoff_freq=cutoff_freq,
         )
     return df
-
-
-# ---------------------------------------------------------------------------
-# Contamination flagging
-# ---------------------------------------------------------------------------
-
-
-def flag_contamination_periods(
-    df: pd.DataFrame,
-    q_col: str = "Q",
-    *,
-    contamination_thresh: float,
-    delta_t: float,
-    rm_window_h: float = 1,
-    lag_h: float = 1,
-) -> pd.DataFrame:
-    """
-    Detect moisture-contamination events and propagate a binary flag forward
-    in time.
-
-    The algorithm:
-
-    1. For every sample, compute the deviation of ``q_col`` from its rolling
-       mean.  Samples whose deviation exceeds ``contamination_thresh`` are
-       marked as contaminated (``flag = 1``).
-    2. Apply a forward-looking rolling maximum over ``lag_h`` hours so that
-       any run starting within ``lag_h`` after a contamination event is also
-       excluded.
-
-    The contamination threshold must be derived externally (e.g. from a clean
-    reference period) and passed in explicitly.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Master time series (uniform 10 Hz grid).
-    q_col : str
-        Name of the humidity column to use for contamination detection.
-    contamination_thresh : float
-        Absolute deviation threshold above which a sample is flagged.
-        Typically ``CONTAM_SIGMA * σ`` where ``σ`` is estimated from a
-        clean reference period.
-    rm_window_h : float
-        Window size [hours] for the rolling mean used as a local baseline.
-    lag_h : float
-        Duration [hours] for which the flag is propagated backward after a
-        contamination event.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of *df* with an additional integer ``flag`` column
-        (0 = clean, 1 = contaminated or post-contamination).
-
-    Notes
-    -----
-    Suitable for inclusion in ``time_irrev/preprocessing.py`` alongside
-    the other signal-cleaning helpers.
-    """
-    df = df.copy()
-
-    rm_window_samples = int(rm_window_h * 3600 / delta_t)
-    rolling_mean = df[q_col].rolling(window=rm_window_samples, center=True).mean()
-    is_contaminated = (np.abs(df[q_col] - rolling_mean) > contamination_thresh).astype(
-        int
-    )
-
-    lag_samples = int(lag_h * 3600 / delta_t)
-    df["flag"] = (
-        is_contaminated.rolling(window=lag_samples, min_periods=1).max().astype(int)
-    )
-
-    return df
-
-
-# ---------------------------------------------------------------------------
-# Segment selection
-# ---------------------------------------------------------------------------
-
-
-def split_into_valid_segments(
-    df: pd.DataFrame,
-    cols: list[str],
-    segment_freq: str = "30min",
-    saveindex: str | os.PathLike | None = None,
-) -> list[pd.DataFrame]:
-    """
-    Partition a uniformly-sampled time series into non-overlapping segments,
-    retaining only those that are free of flagged or missing data.
-
-    A segment is discarded if it contains *any* NaN or flagged sample in the
-    requested columns.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Master time series with a ``flag`` column (produced by
-        :func:`flag_contamination_periods`) and a uniform DatetimeIndex.
-    cols : list[str]
-        Variable columns to check for completeness.  ``flag`` is appended
-        automatically.
-    segment_freq : str
-        Pandas offset alias for the segment duration (default ``"30min"``).
-    saveindex : str, os.PathLike, or None
-        If given, the start/end timestamps of each valid segment are written
-        to this file (semicolon-delimited, one segment per line).  The parent
-        directory must already exist.  The file is written atomically so a
-        failed run never leaves a partial index on disk.
-
-    Returns
-    -------
-    list[pd.DataFrame]
-        Ordered list of clean segment DataFrames.
-
-    Notes
-    -----
-    Suitable for inclusion in ``time_irrev/preprocessing.py``.
-
-    The ``origin`` passed to :class:`pandas.Grouper` is hard-coded to the
-    campaign start date so that segment boundaries are reproducible
-    regardless of the first available timestamp.
-    """
-    cols_to_check = cols + ["flag"]
-    df_work = df[cols_to_check].copy()
-    df_work.loc[df["flag"] == 1, cols] = np.nan  # mask flagged rows
-
-    grouper = pd.Grouper(freq=segment_freq, origin="2006-04-25 00:00:00")
-    segments = [
-        group
-        for _, group in df_work.groupby(grouper)
-        if len(group) > 0 and not group.isnull().values.any()
-    ]
-    if saveindex is not None:
-        with open(saveindex, "w") as f:
-            for run in segments:
-                f.write((str(run.index[0]) + ";" + str(run.index[-1])) + "\n")
-    if saveindex is not None:
-        if not isinstance(saveindex, (str, os.PathLike)):
-            raise TypeError(
-                f"saveindex must be a str or os.PathLike, got {type(saveindex).__name__!r}"
-            )
-        save_path = Path(saveindex)
-        if not save_path.parent.exists():
-            raise NotADirectoryError(
-                f"Parent directory does not exist: {save_path.parent}"
-            )
-        # Write atomically: only replace the target file if the write succeeds
-        tmp_fd, tmp_path = mkstemp(dir=save_path.parent, suffix=".tmp")
-        try:
-            with os.fdopen(tmp_fd, "w") as f:
-                f.writelines(f"{run.index[0]};{run.index[-1]}\n" for run in segments)
-            Path(tmp_path).replace(save_path)  # atomic on POSIX
-        except Exception:
-            Path(tmp_path).unlink(missing_ok=True)  # clean up on failure
-            raise
-
-    return segments

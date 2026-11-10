@@ -4,3 +4,5 @@ time_irrev_turbulence.egg-info/
 **/__pycache__/
 README.md
 docs/
+archive/
+neon/data/

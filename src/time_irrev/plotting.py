@@ -29,6 +29,7 @@ from scipy.interpolate import interp1d
 
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy import stats
 
 from .config import COLORS, OUTPUT_DIR
 from .io import load_results
@@ -117,20 +118,22 @@ def compute_ensemble_stats(
 # ---------------------------------------------------------------------------
 
 
-def _interp_to_grid(
-    tau: np.ndarray, values: np.ndarray, scale_interp: np.ndarray
-) -> np.ndarray:
-    """
-    Interpolate a single run's metric values onto the common `scale_interp` grid.
-
-    `tau` need not be sorted. Points of `scale_interp` outside the range of
-    `tau` are set to NaN rather than raising, so a run with partial coverage
-    still contributes wherever it overlaps the grid.
-    """
-    tau = np.asarray(tau)
-    values = np.asarray(values)
-    order = np.argsort(tau)
-    return np.interp(scale_interp, tau[order], values[order], left=np.nan, right=np.nan)
+def _interp_to_grid(x, y, x_new, log_x=True):
+    """Linear interpolation (in log-x by default); NaN outside the data range."""
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    if log_x:
+        ok &= x > 0
+    x, y = x[ok], y[ok]
+    if x.size < 2:
+        return np.full(np.shape(x_new), np.nan)
+    x, idx = np.unique(x, return_index=True)  # sorts and drops duplicate x
+    y = y[idx]
+    xq = np.asarray(x_new, float)
+    if log_x:
+        x, xq = np.log(x), np.log(xq)
+    return np.interp(xq, x, y, left=np.nan, right=np.nan)
 
 
 # %%
@@ -153,7 +156,7 @@ def _collect_ensemble_data(
         ``data[metric][var]`` is a list of 1D arrays (one per run), each
         already interpolated onto `scale_interp`.
     """
-
+    precip = False
     if stations_group is not None:
         precip = True
         var_list = ["PRCP", "PRCP_perm"]
@@ -217,21 +220,25 @@ def _plot_metric_panel(
     title: str,
     band: str = "std",
     ci: tuple[float, float] = (2.5, 97.5),
+    min_runs: int = 3,
+    show_as_ensemble: bool = True,
     log_scale: bool,
 ) -> None:
     """
-    Draw the ensemble mean +/- dispersion band of one metric for every variable on `ax`.
+    Draw the ensemble mean +/- band of one metric for every variable on `ax`.
 
     Parameters
     ----------
-    band : {"std", "ci"}
-        "std" shades mean +/- one standard deviation across runs.
-        "ci" shades an empirical percentile interval across runs (see `ci`).
-    ci : (float, float)
-        Lower/upper percentiles to use when `band="ci"`. Ignored otherwise.
+    band : {"std", "ci", "mean_ci"}
+        "std"     : mean +/- one sample standard deviation across runs.
+        "ci"      : empirical percentile interval across runs (see `ci`).
+        "mean_ci" : t-based confidence interval on the mean; the level is
+                    taken from `ci`, e.g. (2.5, 97.5) -> 95 %.
+    min_runs : int
+        Scales where fewer runs contribute are left blank (NaN).
     """
-    if band not in ("std", "ci"):
-        raise ValueError(f"band must be 'std' or 'ci', got {band!r}")
+    if band not in ("std", "ci", "mean_ci"):
+        raise ValueError(f"band must be 'std', 'ci' or 'mean_ci', got {band!r}")
 
     for var, color in zip(var_list, colors):
         runs = data[var]
@@ -239,18 +246,43 @@ def _plot_metric_panel(
             warnings.warn(f"No valid runs for metric '{metric}', variable '{var}'.")
             continue
 
-        ens_arr = np.stack(runs, axis=0)
-        with np.errstate(invalid="ignore"):
-            mean = np.nanmean(ens_arr, axis=0)
-            if band == "std":
-                std = np.nanstd(ens_arr, axis=0)
-                lower, upper = mean - std, mean + std
-            else:
-                lower = np.nanpercentile(ens_arr, ci[0], axis=0)
-                upper = np.nanpercentile(ens_arr, ci[1], axis=0)
+        if show_as_ensemble:
+            ens_arr = np.stack(runs, axis=0)
+            n = np.isfinite(ens_arr).sum(axis=0)
 
-        ax.fill_between(scale_interp, lower, upper, color=color, alpha=0.2, lw=0)
-        ax.plot(scale_interp, mean, "--", lw=2, c=color, label=var)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mean = np.nanmean(ens_arr, axis=0)
+                if band == "std":
+                    std = np.nanstd(ens_arr, axis=0, ddof=1)
+                    lower, upper = mean - std, mean + std
+                elif band == "ci":
+                    lower = np.nanpercentile(ens_arr, ci[0], axis=0)
+                    upper = np.nanpercentile(ens_arr, ci[1], axis=0)
+                else:  # "mean_ci"
+                    level = (ci[1] - ci[0]) / 100
+                    std = np.nanstd(ens_arr, axis=0, ddof=1)
+                    tcrit = stats.t.ppf(0.5 + level / 2, np.maximum(n - 1, 1))
+                    half = tcrit * std / np.sqrt(np.maximum(n, 1))
+                    lower, upper = mean - half, mean + half
+
+            bad = n < min_runs
+            mean, lower, upper = (np.where(bad, np.nan, a) for a in (mean, lower, upper))
+
+            ax.fill_between(scale_interp, lower, upper, color=color, alpha=0.2, lw=0)
+            ax.plot(scale_interp, mean, "--", lw=2, c=color, label=var)
+
+        else:
+            for i, station_values in enumerate(runs):
+                ax.plot(
+                    scale_interp,
+                    station_values,
+                    "-",
+                    lw=0.9,
+                    alpha=0.45,
+                    c=color,
+                    label=var if i == 0 else "_nolegend_",
+                )
 
     ax.axvline(x=1.0, ls="--", lw=0.5, c="k")
     ax.set_xlabel(r"$\tau / \Gamma_o$")
@@ -267,13 +299,16 @@ def plot_irreversibility_multiscale(
     metrics: list[str] | None = None,
     *,
     scale_range: tuple[float, float] = (0.05, 10.1),
-    n_interp: int = 100,
+    n_interp: int = 200,
+    show_as_ensemble: bool = True,
     band: str = "std",
     ci: tuple[float, float] = (2.5, 97.5),
+    min_runs: int = 3,
     log_metrics: tuple[str, ...] = ("kl_div",),
     ncols: int = 2,
     var_list: list[str] | None = None,
     stations_group: dict[str, str] | None = None,
+    diag_var: str | None = None,
     figsize: tuple[float, float] | None = None,
     fname: str | None = None,
 ) -> tuple[plt.Figure, np.ndarray]:
@@ -286,52 +321,27 @@ def plot_irreversibility_multiscale(
 
     Parameters
     ----------
-    results : list of dict
-        One entry per run. Each entry maps a variable label (e.g. "ur", "w")
-        to a dict holding "scales" (np.ndarray), "int_scale" (float), and one
-        array per metric of interest.
-    delta_t : float
-        Sampling interval, used to convert scales to physical lag.
-    metrics : list of str or None
-        Metrics to plot, one per panel. Defaults to
-        ``["skewness", "rev_coeff", "kl_div", "hellinger"]``.
-    scale_range : (float, float)
-        Min/max of the normalised lag grid used for interpolation/plotting.
-    n_interp : int
-        Number of points on the (log-spaced) interpolation grid.
-    band : {"std", "ci"}
-        "std" shades mean +/- one standard deviation across runs.
-        "ci" shades an empirical percentile interval across runs (see `ci`).
-    ci : (float, float)
-        Lower/upper percentiles to use when `band="ci"`. Ignored otherwise.
-    log_metrics : tuple of str
-        Metrics to draw with a log y-axis.
-    ncols : int
-        Number of columns in the panel grid; rows are inferred from
-        ``len(metrics)``.
-    var_list : list of str
-        Variable labels to overlay (one colour each).
-    stations_group : dict or None
-        If given, used to separate precipitation results into clusters.
-    figsize : (float, float) or None
-        Figure size; defaults to a size scaled to the grid.
-    fname : str or None
-        If given, save figure to ``OUTPUT_DIR / f"{fname}.pdf"``.
-
-    Returns
-    -------
-    fig : plt.Figure
-    axs : np.ndarray of plt.Axes (flattened)
+    ...
+    diag_var : str or None
+        If given, plot only this diagnostic variable: the ensemble summary
+        from `_plot_metric_panel`, plus every individual run as a thin grey
+        line. Overrides `var_list` and `stations_group`.
+    ...
     """
+    precip = False
     if metrics is None:
         metrics = ["skewness", "rev_coeff", "kl_div", "hellinger"]
 
-    if var_list is None:
+    if diag_var is not None:
+        var_list = [diag_var]
+    elif var_list is None:
         if stations_group is not None:
             precip = True
             var_list = ["HE", "LE", "PRCP_perm"]
         else:
-            raise ValueError("Either stations_group or var_list must be provided.")
+            raise ValueError(
+                "One of diag_var, stations_group or var_list must be provided."
+            )
 
     scale_interp = np.logspace(
         np.log10(scale_range[0]), np.log10(scale_range[1]), n_interp
@@ -343,7 +353,7 @@ def plot_irreversibility_multiscale(
         metrics,
         scale_interp,
         var_list=var_list if not precip else None,
-        stations_group=stations_group,
+        stations_group=stations_group if diag_var is None else None,
     )
 
     n_panels = len(metrics)
@@ -369,7 +379,29 @@ def plot_irreversibility_multiscale(
             log_scale=metric in log_metrics,
             band=band,
             ci=ci,
+            min_runs=min_runs,
+            show_as_ensemble=show_as_ensemble,
         )
+
+        if diag_var is not None:
+            first = True
+            for r in results:
+                if diag_var not in r or metric not in r[diag_var]:
+                    continue
+                res = r[diag_var]
+                tau_norm = res["scales"] * delta_t / res["int_scale"]
+                mask = (tau_norm >= scale_range[0]) & (tau_norm <= scale_range[1])
+                ax.plot(
+                    tau_norm[mask],
+                    np.asarray(res[metric])[mask],
+                    c="gray",
+                    linestyle="-",
+                    alpha=0.5,
+                    lw=0.5,
+                    zorder=1,
+                    label="Individual runs" if first else "_nolegend_",
+                )
+                first = False
 
     for ax in axs[n_panels:]:
         ax.set_visible(False)
@@ -380,7 +412,7 @@ def plot_irreversibility_multiscale(
             handles,
             labels,
             loc="upper center",
-            ncol=min(len(var_list), 5),
+            ncol=min(len(handles), 5),
             frameon=True,
             bbox_to_anchor=(0.5, 0.98),
         )
@@ -564,3 +596,25 @@ def plot_resampled_timeseries(
             ax.xaxis.set_major_locator(mdates.DayLocator(interval=5))
             ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     return fig, axs
+
+
+# ---------------------------------------------------------------------------
+# Integral scale map
+# ---------------------------------------------------------------------------
+
+def plot_integral_scale_map(veneto_map_inset, lparams, station_group_masks, save_dir):
+    """Plot integral scale map."""
+    veneto_map_inset.add_scatter(
+        data_df=lparams,
+        data_col="int_scale",
+        crs=4326,
+        temporary=True,
+        to_show=["raster", "base"],
+        x_col="Lon",
+        y_col="Lat",
+        s=100,
+        cmap="plasma",
+        cb_label="$\\Gamma_{{o}} [h]$",
+        categories=station_group_masks,
+        save_filepath=save_dir / "integral_scale_map.png",
+    )

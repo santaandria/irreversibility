@@ -12,14 +12,27 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
-    "pandas>=2.0",
+    "pandas>=2.0,<3.0.0",
     "matplotlib>=3.7",
     "statsmodels>=0.14",
     "joblib>=1.3",
+    "tqdm>=4.65",
     "cycler>=0.12",
+    "h5py",
+    "neonutilities",
+    "piecewise-regression",
+    "pywavelets",
+    "geopandas",
+    "cartopy",
+    "rioxarray",
+    "eomaps",
 ]
 
 [project.optional-dependencies]
+# Only required when writing output with `--format parquet`
+parquet = [
+    "pyarrow",
+]
 dev = [
     "pytest>=7",
     "pytest-cov",

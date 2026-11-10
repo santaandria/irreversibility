@@ -73,7 +73,7 @@ def compute_turbulent_fluxes(
     z_eff: float | None = None,
     cp: float | str = 1005.0,
     rho_mean: float | None = None,
-    T_raw: str | None = None,
+    T_mean: float | None = None,
 ) -> TurbulentFluxes:
     """
     Compute turbulent fluxes from a pre-processed eddy-covariance run.
@@ -96,8 +96,8 @@ def compute_turbulent_fluxes(
         Mean air density [kg m⁻³]. Used only if the dataframe does not
         contain a ``rho`` column.
 
-    T_raw : float, optional
-        Column name containing the raw temperature data [K]. Used only if the dataframe contains high-pass
+    T_mean : float, optional
+        Mean temperature [K]. Used only if the dataframe contains high-pass
         filtered data and the Monin-Obukhov length is to be computed.
 
     Returns
@@ -106,7 +106,7 @@ def compute_turbulent_fluxes(
     """
     df = df.copy()
 
-    T_mean = df["T"].mean() if T_raw is None else df[T_raw].mean()
+    T_mean = df["T"].mean() if T_mean is None else T_mean
 
     # ------------------------------------------------------------------
     # Temperature units
@@ -264,8 +264,6 @@ def process_run(
     delta_t: float,
     preprocessing: Sequence[Callable[[pd.DataFrame], pd.DataFrame]] = (),
     rho_mean: float | None = None,
-    T_raw: str | None = None,
-    wind_cols: tuple[str, str] = ("ur", "vr"),
     stationarity_params: dict | None = None,
 ) -> tuple[pd.DataFrame, dict] | None:
     """
@@ -301,12 +299,6 @@ def process_run(
         ]
     rho_mean : float | None, optional
         Mean air density [kg/m³]. If None, inferred inside flux routine.
-    T_raw : str | None
-        Column name for raw temperature data (optional). Needed for the Monin-Obukhov length computation
-         only if the preprocessing step applies a high-pass.
-    wind_cols : tuple[str, str], default=("ur", "vr")
-        Column names of rotated horizontal wind components.
-        Used for mean wind speed diagnostic.
     stationarity_params : dict | None, optional
         Configuration for stationarity testing. Expected keys:
             - "cols": list[str]
@@ -334,19 +326,12 @@ def process_run(
         print(f"WARNING: {run_id} failed - skipping: {e}")
         return None
 
-    hp_filtered = any(
-        isinstance(p, partial) and p.func is apply_high_pass for p in preprocessing
-    )
-    if hp_filtered and T_raw is None:
-        raise ValueError(
-            "T_raw must be provided if preprocessing includes a high-pass filter."
-        )
-
     # -------------------------
     # mean wind speed
     # -------------------------
-    u_col, v_col = wind_cols
-    umean = np.sqrt(run[u_col].mean() ** 2 + run[v_col].mean() ** 2)
+    mean_u = float(run.attrs["raw_mean"]["u"])
+    mean_v = float(run.attrs["raw_mean"]["v"])
+    umean = np.sqrt(mean_u ** 2 + mean_v ** 2)
 
     # -------------------------
     # preprocessing pipeline
@@ -358,7 +343,7 @@ def process_run(
     # flux computation
     # -------------------------
     fluxes = compute_turbulent_fluxes(
-        run, z_eff=z_eff, rho_mean=rho_mean, T_raw=T_raw if hp_filtered else None
+        run, z_eff=z_eff, rho_mean=rho_mean, T_mean=run.attrs["raw_mean"]["T"]
     )
 
     # -------------------------
@@ -417,8 +402,6 @@ def process_all_runs(
     delta_t: float,
     preprocessing: Sequence[Callable[[pd.DataFrame], pd.DataFrame]] = (),
     rho_mean: float | None = None,
-    T_raw: str | None = None,
-    wind_cols: tuple[str, str] = ("ur", "vr"),
     stationarity_params: dict | None = None,
     n_workers: int | None = None,
 ) -> tuple[list[pd.DataFrame], pd.DataFrame]:
@@ -444,11 +427,6 @@ def process_all_runs(
         Shared preprocessing pipeline applied to all runs.
     rho_mean : float | None
         Mean density (optional).
-    T_raw : str | None
-        Column name for raw temperature data (optional). Needed for the Monin-Obukhov length computation
-         only if the preprocessing step applies a high-pass.
-    wind_cols : tuple[str, str]
-        Wind component columns used for diagnostics.
     stationarity_params : dict | None
         Stationarity configuration shared across runs.
     n_workers : int | None
@@ -480,8 +458,6 @@ def process_all_runs(
         delta_t=delta_t,
         preprocessing=preprocessing,
         rho_mean=rho_mean,
-        T_raw=T_raw,
-        wind_cols=wind_cols,
         stationarity_params=stationarity_params,
     )
 

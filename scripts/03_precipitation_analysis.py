@@ -21,7 +21,7 @@ Output
 
 Usage
 -----
-    python scripts/04_precipitation_analysis.py [--n-jobs N]
+    python scripts/03_precipitation_analysis.py
 """
 
 # %%
@@ -33,28 +33,33 @@ import logging
 
 import numpy as np
 import pandas as pd
-from joblib import Parallel, delayed
 
 from time_irrev.config import DELTA_T_PRCP, OUTPUT_DIR
+from time_irrev.maps_helper import create_veneto_map
+from time_irrev.plotting import plot_integral_scale_map
+from time_irrev.precip import compute_lparams
 from time_irrev.irreversibility import irreversibility_analysis
 from time_irrev.plotting import plot_irreversibility_multiscale
-from time_irrev.io import save_results, load_results
+from time_irrev.io import save_results, load_results#
+from time_irrev.mplstyle import apply_style
 
+
+apply_style()
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-# %%
+# %%data
 # ---------------------------------------------------------------------------
 # Paths and metadata
 # ---------------------------------------------------------------------------
 RUN_ANALYSIS = False  # If False, load previously saved results
 
 DATA_DIR = Path("../data/filled_sampling")
-META_CSV = Path("../data/gt_30y_lt_1perc_missing.csv")
-LPARAMS_CSV = Path("../data/lparams.csv")
+META_CSV = Path("./data/gt_30y_lt_1perc_missing.csv")
+OUTPUT_DIR = Path("./output/time_reversibility")
 
 STATIONS_TO_REMOVE = ["096_RO_Ba", "112_RO_Ro"]
 
@@ -65,25 +70,6 @@ if RUN_ANALYSIS:
 
 
 np.random.seed(0)  # reproducibility
-
-
-# # %%
-# # ---------------------------------------------------------------------------
-# # Single-station worker
-# # ---------------------------------------------------------------------------
-# def load_station_data(station_id: str) -> pd.DataFrame:
-# """
-# Load precipitation time series for a given station.
-
-# Returns a DataFrame with datetime index and column "PRCP".
-# """
-# df = pd.read_csv(
-# DATA_DIR / f"{station_id}.csv",
-# parse_dates=["datetime"],
-# index_col="datetime",
-# )
-# return df[["PRCP"]]
-
 
 # ---------------------------------------------------------------------------
 # Main
@@ -97,13 +83,27 @@ if __name__ == "__main__":
         .drop(STATIONS_TO_REMOVE, errors="ignore")
         .reset_index()
     )
-    lparams = pd.read_csv(LPARAMS_CSV).set_index("station_id")
+    station_ids = stations_df["station_id"].tolist()
+    logger.info("Running integral computation")
+    lp = compute_lparams(station_ids, DATA_DIR, DELTA_T_PRCP)
+    lparams = pd.DataFrame(lp).set_index("station_id")
+    lparams.to_csv(OUTPUT_DIR / "lparams.csv", index=True)
+    lparams = lparams.join(stations_df.set_index("station_id")[["Elv", "Lat", "Lon"]])
     stations_group = lparams["Elv"].gt(250).map({True: "HE", False: "LE"}).to_dict()
 
-    station_ids = stations_df["station_id"].tolist()
+    # %%
+    lparams["int_scale"] = lparams["A"] / 4
+    station_group_masks = {
+        "d": stations_df["Elv"] > 250,
+        "o": stations_df["Elv"] <= 250,
+    }
+    veneto_map_inset = create_veneto_map(cb=1.5, show=False, add_inset=True)
+    plot_integral_scale_map(veneto_map_inset, lparams.reset_index(), station_group_masks, OUTPUT_DIR)
+    logger.info("Integral scale map saved to output directory.")
+    # %%
 
     if RUN_ANALYSIS:
-        # TODO: Set the integral scale of precipitation to the one from lorentzian fit instead of ACF. Add calculation and plot here.
+        logger.info("Running irreversibility analysis for precipitation data.")
         results = irreversibility_analysis(
             run_ids=station_ids,
             delta_t=DELTA_T_PRCP,
@@ -113,6 +113,7 @@ if __name__ == "__main__":
                 index_col="datetime",
             ),
             analysis_vars=["PRCP"],
+            int_scales=lparams["int_scale"].to_dict()
         )
 
         for station_id, result in zip(station_ids, results):
@@ -123,6 +124,7 @@ if __name__ == "__main__":
                     station_id,
                     fname_template="{station_id}_results.json",
                 )
+                logger.info(f"Results for {station_id} saved")
 
         logger.info("Analysis complete.")
 
@@ -142,16 +144,29 @@ if __name__ == "__main__":
                 results.append(None)
 
     # %%
-    fig, _ = plot_irreversibility_multiscale(
+    logger.info(f"Generating the plots")
+    fig, axs = plot_irreversibility_multiscale(
         results,
         delta_t=DELTA_T_PRCP,
         metrics=["skewness", "rev_coeff", "kl_div", "hellinger"],
-        scale_range=(0.05, 10),
+        scale_range=(1e-2, 100),
         ncols=2,
         band="ci",
         stations_group=stations_group,
         # figsize=(10, 4),
-        fname="PRCP_irrev",
+        # fname="PRCP_irrev",
     )
+    ymin, ymax = axs[2].get_ylim()
+    axs[2].set_ylim((5e-7, ymax))
+    leg = fig.legends[0]
 
+    new_labels = {
+        "HE": r"$\text{High Elevation}$",
+        "LE": r"$\text{Low Elevation}$",
+        "PRCP_perm": r"$\text{PRCP}_{\text{perm}}$",
+    }
+    for text in leg.get_texts():
+        text.set_text(new_labels.get(text.get_text(), text.get_text()))
+    fig.savefig(OUTPUT_DIR / "PRCP_irrev.pdf", format="pdf")
+    logger.info("Plot generated")
 # %%

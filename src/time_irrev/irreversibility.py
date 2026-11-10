@@ -242,6 +242,49 @@ def increment_skewness(x: np.ndarray, tau: int) -> float:
 # ---------------------------------------------------------------------------
 # Full multi-scale analysis
 # ---------------------------------------------------------------------------
+def geometric_lags(start, stop, rel_step=0.02):
+    """
+    Generate logarithmically spaced integer lags with a fixed relative increment.
+    Consecutive lags satisfy
+        tau[i+1] ≈ (1 + rel_step) * tau[i],
+    so that the relative spacing is approximately constant:
+        (tau[i+1] - tau[i]) / tau[i] ≈ rel_step.
+
+    This produces a uniform sampling on a logarithmic axis since
+        Δlog10(tau) = log10(1 + rel_step),
+
+    which is constant for all lags.
+
+    The corresponding number of points per decade is
+        N_decade = 1 / log10(1 + rel_step).
+
+    Examples
+    --------
+    rel_step = 0.10  -> Δlog10 ≈ 0.0414  -> ~24 points/decade
+    rel_step = 0.05  -> Δlog10 ≈ 0.0212  -> ~47 points/decade
+    rel_step = 0.02  -> Δlog10 ≈ 0.0086  -> ~116 points/decade
+    rel_step = 0.01  -> Δlog10 ≈ 0.0043  -> ~231 points/decade
+
+    Parameters
+    ----------
+    start : int
+        First lag.
+    stop : int
+        Maximum lag (inclusive).
+    rel_step : float, default=0.02
+        Relative increment between consecutive lags.
+
+    Returns
+    -------
+    numpy.ndarray
+        Monotonically increasing array of integer lags.
+    """
+    r = 1 + rel_step
+    taus = [start]
+    while taus[-1] < stop:
+        taus.append(int(np.ceil(taus[-1] * r)))
+    return np.unique(taus)
+
 
 
 def compute_scalewise_irrev(
@@ -282,21 +325,16 @@ def compute_scalewise_irrev(
     if log_grid:
         if idx_integral is None:
             raise ValueError("idx_integral must be provided for log_grid=True")
-
         if idx_integral > 0:
             i_values = np.concatenate(
                 [
-                    np.arange(1, idx_integral + 1),
-                    2
-                    ** np.arange(
-                        int(np.log2(idx_integral)) + 1,
-                        int(np.log2(tau_max)),
-                    ),
-                ]
-            )
+                    np.arange(1, 2 * idx_integral + 1),
+                    geometric_lags(2 * idx_integral + 1, tau_max, rel_step=0.05),
+                ])
         else:
             # If integral scale < Sampling resolution
-            i_values = 2 ** np.arange(1, int(np.log2(tau_max)))
+            i_values = geometric_lags(1, tau_max, rel_step=0.05)
+        i_values = i_values[i_values < tau_max]
     else:
         i_values = np.arange(1, tau_max)
     skewness, rev_coeff, kl_div, hellinger, asym_muller = [], [], [], [], []
@@ -353,26 +391,27 @@ def analyse_run(
     for var in analysis_vars:
         x = run[var].values
         x = (x - x.mean()) / x.std()
+
         if int_scale is None:
-            _, _, int_scale, _ = acf_and_integral_scale(x, delta_t)
+            _, _, var_int_scale, _ = acf_and_integral_scale(x, delta_t)
+        else:
+            var_int_scale = int_scale
 
-        idx_integral = int(int_scale / delta_t)
+        idx_integral = int(var_int_scale / delta_t)
+        tau_max = min(101 * idx_integral, len(x) // 3)
+
         run_results[var] = compute_scalewise_irrev(
-            x,
-            tau_max=min(11 * idx_integral, len(x) // 3),
-            intermittent=True,
-            log_grid=False,
+            x, tau_max=tau_max, intermittent=True,
+            log_grid=log_grid, idx_integral=idx_integral,
         )
-        run_results[var]["int_scale"] = int_scale
+        run_results[var]["int_scale"] = var_int_scale
 
-        if var == "T" or var == "PRCP":  # Permuted reference (T only)
+        if var in ("T", "PRCP"):
             run_results[var + "_perm"] = compute_scalewise_irrev(
-                np.random.permutation(x),
-                tau_max=min(11 * idx_integral, len(x) // 3),
-                intermittent=True,
-                log_grid=log_grid,
+                np.random.permutation(x), tau_max=tau_max, intermittent=True,
+                log_grid=log_grid, idx_integral=idx_integral,
             )
-            run_results[var + "_perm"]["int_scale"] = int_scale
+            run_results[var + "_perm"]["int_scale"] = var_int_scale
 
     return run_results
 
@@ -388,6 +427,8 @@ def _process_single_run(
     delta_t: float,
     analysis_vars: list[str],
     load_run: Callable[[RunID], pd.DataFrame],
+    log_grid: bool = False, 
+    int_scale: float | None = None,
 ) -> tuple[RunID, dict[str, Any] | None]:
     """
     Load and analyse a single run.
@@ -404,12 +445,13 @@ def _process_single_run(
     """
     try:
         run = load_run(run_id)
+
         result = analyse_run(
             run,
             delta_t=delta_t,
             analysis_vars=analysis_vars,
-            int_scale=None,
-            log_grid=False,
+            int_scale=int_scale, 
+            log_grid=log_grid,
         )
         result["run_id"] = run_id
     except Exception:
@@ -424,6 +466,8 @@ def irreversibility_analysis(
     analysis_vars: list[str],
     load_run: Callable[[RunID], pd.DataFrame],
     n_workers: int | None = None,
+    log_grid: bool = False,
+    int_scales: dict[RunID, float] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Run the irreversibility analysis for a batch of runs in parallel.
@@ -453,7 +497,7 @@ def irreversibility_analysis(
     logger.info(f"Processing {len(run_ids)} runs with {n_jobs} workers.")
 
     raw_results = Parallel(n_jobs=n_jobs, verbose=10)(
-        delayed(_process_single_run)(run_id, delta_t, analysis_vars, load_run)
+        delayed(_process_single_run)(run_id, delta_t, analysis_vars, load_run, log_grid, int_scales[run_id] if int_scales is not None else None)
         for run_id in run_ids
     )
 
