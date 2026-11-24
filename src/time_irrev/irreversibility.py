@@ -51,14 +51,26 @@ def kl_divergence_conditioned(
     n_bins_dx: int = N_BINS_DX,
 ) -> float:
     """
-    Estimate the KL divergence between forward and backward conditional
-    increment PDFs.
+    Estimate the two-point relative entropy <Z_tau> (Supplement Eq. S4),
+    i.e. the KL divergence between the forward and time-reversed laws of
+    (x_t, x_{t+tau}), written in increment coordinates.
 
-    Partitions the state space into *n_bins_x* equiprobable bins and computes
+    The state range is split into *n_bins_x* equal-width bins I_j, and
 
-        D_KL = Σⱼ p(xⱼ) · KL[ p(Δxₜ|xⱼ) ‖ p(-Δxₜ|xⱼ) ]
+        <Z_tau> = sum_j w_j * KL[ p(dx | x_t in I_j) || p~(dx | x_{t+tau} in I_j) ]
 
-    where Δxₜ = (x_{t+τ} - xₜ)/τ.
+    where dx = (x_{t+tau} - x_t)/tau, w_j is the fraction of x_t in I_j, and
+    p~ is the density of the reversed increment (x_t - x_{t+tau})/tau,
+    conditioned on the END point x_{t+tau} in I_j. Conditioning the reversed
+    increment on the end point makes this the exact two-point KL divergence;
+    conditioning on the starting point would not.
+
+    Within each state bin, both samples are binned on *n_bins_dx* equal-width
+    bins spanning their common range. Increment bins with forward mass but no
+    reversed mass (infinite log-ratio) are omitted, so the estimate is finite
+    but not guaranteed to be non-negative. The population value is 0 for a
+    reversible process; the estimate carries a small finite-sample bias.
+    The estimator is invariant to rescaling of `data` by a positive constant.
 
     Parameters
     ----------
@@ -71,7 +83,6 @@ def kl_divergence_conditioned(
     Returns
     -------
     float
-        Non-negative KL divergence; 0 for a reversible process.
     """
     x = data[:-tau]
     x_tau = data[tau:]
