@@ -1,9 +1,9 @@
-# Time-Irreversibility in Atmospheric Turbulence
+# Time-Irreversibility in Atmospheric Turbulence & Precipitation
 
 Code supporting the manuscript:
 
 > **"Precipitation Generation, Energy Cascades and Time Reversibility"**  
-> Andria, S., Zorzetto, E., Katul, G., & Marani, M.
+> Andria, S., Marani, M., Katul, G., & Zorzetto, E.
 
 ---
 

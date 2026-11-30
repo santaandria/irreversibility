@@ -1,5 +1,5 @@
 data/
-output/precip_irrev
+output/time_reversibility/precip_irrev
 time_irrev_turbulence.egg-info/
 **/__pycache__/
 README.md

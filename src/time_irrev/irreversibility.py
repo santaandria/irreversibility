@@ -7,6 +7,17 @@ All metrics compare the forward-time probability structure of a time series
 with its time-reversed counterpart.  A value of zero indicates reversibility
 (e.g. a Gaussian white-noise process).
 
+Zeros (dry intervals) and active pairs are always identified on the raw series.
+The metrics are then computed on the normalized series, which by default is
+demeaned and scaled to unit variance (normalize="standard"); normalize="nonzero"
+instead divides the raw series by the standard deviation of its nonzero values
+without demeaning. Demeaning must therefore NOT be applied before calling
+compute_scalewise_irrev, otherwise the zeros can no longer be identified.
+
+With exclude_zero_pairs=True, compute_scalewise_irrev returns the metrics on
+active pairs (zero-zero pairs excluded) under the plain keys and, alongside,
+the same metrics on all pairs under the keys "<metric>_all".
+
 Metrics implemented
 -------------------
 kl_divergence_conditioned   : KL divergence of conditional increment PDFs
@@ -42,6 +53,27 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # KL-divergence estimator (state-conditioned increment histograms)
 # ---------------------------------------------------------------------------
+
+
+def _equal_width_edges(lo: float, hi: float, n_bins: int, rtol: float = 1e-9) -> np.ndarray:
+    """
+    Equal-width bin edges on [lo, hi] with a fixed convention for values that
+    fall exactly on an interior edge: they always go to the upper bin.
+
+    Quantized data (e.g. 0.2 mm tipping-bucket records) put many values and
+    increments exactly on interior edges. Without this shift, floating-point
+    rounding decides their bin, so the estimate would change under any
+    rescaling or demeaning of the series. Interior edges are lowered by a
+    tolerance far below the bin width; the outer edges are unchanged.
+    """
+    edges = np.linspace(lo, hi, n_bins + 1)
+    edges[1:-1] -= rtol * (hi - lo) / n_bins
+    return edges
+
+
+def _state_index(v: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Bin index 1..n_bins; the maximum goes to the last bin, as in np.histogram."""
+    return np.clip(np.digitize(v, edges), 1, len(edges) - 1)
 
 
 def kl_divergence_conditioned(
@@ -88,11 +120,11 @@ def kl_divergence_conditioned(
     x_tau = data[tau:]
     dx = (x_tau - x) / tau
 
-    x_bins = np.linspace(
-        min(x.min(), x_tau.min()), max(x.max(), x_tau.max()), n_bins_x + 1
+    x_bins = _equal_width_edges(
+        min(x.min(), x_tau.min()), max(x.max(), x_tau.max()), n_bins_x
     )
-    x_idx = np.digitize(x, x_bins)
-    x_tau_idx = np.digitize(x_tau, x_bins)
+    x_idx = _state_index(x, x_bins)
+    x_tau_idx = _state_index(x_tau, x_bins)
 
     kl = 0.0
     for j in range(1, n_bins_x + 1):
@@ -108,7 +140,7 @@ def kl_divergence_conditioned(
 
         lo = min(cond_dx.min(), cond_dx_rev.min())
         hi = max(cond_dx.max(), cond_dx_rev.max())
-        dx_bins = np.linspace(lo, hi, n_bins_dx + 1)
+        dx_bins = _equal_width_edges(lo, hi, n_bins_dx)
 
         fwd, _ = np.histogram(cond_dx, dx_bins)
         rev, _ = np.histogram(cond_dx_rev, dx_bins)
@@ -297,30 +329,134 @@ def geometric_lags(start, stop, rel_step=0.02):
     return np.unique(taus)
 
 
+# Estimator settings used in the Supplement (Sect. S4, "Estimators").
+# Passed explicitly so the SI figures do not depend on src/time_irrev/config.py.
+N_BINS_X_SI = 10        # state bins for <Z_tau>
+N_BINS_DX_SI = 10       # increment bins for <Z_tau>
+N_BINS_COPULA_SI = 10   # copula histogram bins per dimension for H_tau
+EPS_SCALE_SI = 1e-3     # tie-breaking jitter (in units of the raw signal, A = 1)
+
+def active_pairs(x, tau):
+    """True for lagged pairs (x_t, x_{t+tau}) with at least one nonzero value."""
+    return (x[:-tau] != 0) | (x[tau:] != 0)
+
+
+def lawrance_pairs(x0, x1):
+    """Same formula as `lawrance_coefficient`, evaluated on the given pairs."""
+    r_fwd = np.corrcoef(x0 ** 2, x1)[0, 1]
+    r_bwd = np.corrcoef(x0, x1 ** 2)[0, 1]
+    return float(r_fwd - r_bwd)
+
+
+def kl_pairs(x0, x1, tau, n_bins_x=N_BINS_X_SI, n_bins_dx=N_BINS_DX_SI, reverse="end"):
+    """
+    Pair-based copy of `kl_divergence_conditioned`.
+
+    reverse="end"   : reversed increment conditioned on the END point x_{t+tau}
+                      (identical to the library estimator; exact two-point KL, Eq. S4).
+    reverse="start" : reversed increment conditioned on the START point x_t, i.e. the
+                      mirrored form p(-dx | x). Not a reversibility measure; used
+                      only for the OU diagnostic (theory: 2 tanh(theta tau / 2)).
+    """
+    dx = (x1 - x0) / tau
+    x_bins = _equal_width_edges(min(x0.min(), x1.min()), max(x0.max(), x1.max()), n_bins_x)
+    x_idx = _state_index(x0, x_bins)
+    rev_idx = _state_index(x1, x_bins) if reverse == "end" else x_idx
+
+    kl = 0.0
+    for j in range(1, n_bins_x + 1):
+        xi_pmf = (x_idx == j).sum() / len(x0)
+        if xi_pmf == 0:
+            continue
+        cond_dx = dx[x_idx == j]
+        cond_dx_rev = -dx[rev_idx == j]
+        if len(cond_dx) == 0 or len(cond_dx_rev) == 0:
+            continue
+        lo = min(cond_dx.min(), cond_dx_rev.min())
+        hi = max(cond_dx.max(), cond_dx_rev.max())
+        dx_bins = _equal_width_edges(lo, hi, n_bins_dx)
+        fwd, _ = np.histogram(cond_dx, dx_bins)
+        rev, _ = np.histogram(cond_dx_rev, dx_bins)
+        if fwd.sum() == 0 or rev.sum() == 0:
+            continue
+        p = fwd / fwd.sum()
+        q = rev / rev.sum()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_ratio = np.log(p / q)
+        log_ratio = np.nan_to_num(log_ratio, nan=0.0, posinf=0.0, neginf=0.0)
+        kl += np.dot(p, log_ratio) * xi_pmf
+    return kl
+
+
+def _pseudo_observations(x, tau, intermittent=True, eps_scale=EPS_SCALE_SI):
+    """
+    Jittered pseudo-observations (u1, u2) of the lagged pairs, exactly as in
+    `copula_hellinger_distance`. Computed on the full series, so zeros map to
+    u = 0 whichever pairs are later kept in the histogram.
+    """
+    x = np.array(x, dtype=float, copy=True)
+    if intermittent:
+        active = x > 0
+        if active.any():
+            x[active] += eps_scale * np.random.uniform(0, 1, active.sum())
+        return _intermittent_copula(x[:-tau], x[tau:])
+    x += eps_scale * np.random.uniform(0, 1, len(x))
+    return _weibull_copula(x[:-tau], x[tau:])
+
+
+def hellinger_pairs(x, tau, keep, intermittent=True,
+                    eps_scale=EPS_SCALE_SI, n_bins=N_BINS_COPULA_SI):
+    """
+    `copula_hellinger_distance` restricted to the pairs selected by `keep`.
+    Jitter and pseudo-observations are computed on the full series with the
+    library helpers, so the retained pairs have the same (u1, u2) as in the
+    library estimator; only the histogram is restricted.
+    """
+    u1, u2 = _pseudo_observations(x, tau, intermittent, eps_scale)
+    return _hellinger_from_copulas(u1[keep], u2[keep], n_bins)
+
+
 
 def compute_scalewise_irrev(
-    x: np.ndarray,
+    x_raw: np.ndarray,
     tau_max: int | None = None,
     intermittent: bool = False,
+    exclude_zero_pairs: bool = False,
+    s3_active_pairs: bool = True,
     log_grid: bool = False,
     idx_integral: int | None = None,
+    normalize: str = "standard",
 ) -> dict[str, np.ndarray | float]:
     """
     Compute all irreversibility metrics across lag grid.
 
     Parameters
     ----------
-    x : ndarray
-        Normalised (zero-mean, unit-variance) time series.
+    x_raw : ndarray
+        Raw time series (not demeaned). Zeros and active pairs are identified
+        on x_raw, and H is computed from the ranks of x_raw; S3, R and <Z> are
+        computed on the normalized series (see `normalize`).
     tau_max : int | None
         Maximum lag in sample units. If None, it will be computed based as N/3
     intermittent : bool
         Pass True to use the modified copula for zero-inflated series.
+    exclude_zero_pairs : bool
+        If True, the plain keys hold the metrics on active pairs (zero-zero
+        pairs excluded) and the keys "<metric>_all" hold the same metrics on
+        all pairs. If False, only the all-pair metrics are returned (plain keys).
+    s3_active_pairs : bool
+        Only used when exclude_zero_pairs is False: if True, "skewness" is
+        divided by f_a (average over active pairs). "skewness_all" is always
+        the plain average over all pairs.
     log_grid : bool
         Pass True to make the lag grid dense (step 1 sample) from 1 to the integral scale and
         then logarithmic (powers of 2) from the integral scale to tau_max.
     idx_integral : int
         Integral timescale Γ₀ in sample units. Used to define the lag grid if log_grid is True. idx_integral = int(int_scale / delta_t)
+    normalize : {"standard", "nonzero"}
+        "standard": (x_raw - mean) / std, zero mean and unit variance (default).
+        "nonzero" : x_raw / std(x_raw[x_raw != 0]), not demeaned.
+        Only S3 (scale) and R (mean) depend on this choice; <Z> and H do not.
 
     Returns
     -------
@@ -330,9 +466,12 @@ def compute_scalewise_irrev(
         ``rev_coeff``    - lawrance correlation coefficient
         ``kl_div``       - conditioned KL divergence
         ``hellinger``    - copula Hellinger distance
-        ``asym_muller``  - Müller copula asymmetry
+        ``active_frac``  - fraction f_a of active pairs at each lag
+        and, if exclude_zero_pairs is True, ``skewness_all``, ``rev_coeff_all``,
+        ``kl_div_all``, ``hellinger_all`` (all pairs, zero-zero pairs included).
     """
-    tau_max = len(x) // 3 if tau_max is None else tau_max
+    x_raw = np.asarray(x_raw, dtype=float)
+    tau_max = len(x_raw) // 3 if tau_max is None else tau_max
     if log_grid:
         if idx_integral is None:
             raise ValueError("idx_integral must be provided for log_grid=True")
@@ -348,34 +487,66 @@ def compute_scalewise_irrev(
         i_values = i_values[i_values < tau_max]
     else:
         i_values = np.arange(1, tau_max)
-    skewness, rev_coeff, kl_div, hellinger, asym_muller = [], [], [], [], []
+    # Normalized copy for S3, R and <Z>; zeros are always taken from x_raw below.
+    if normalize == "standard":
+        x = (x_raw - x_raw.mean()) / x_raw.std()
+    elif normalize == "nonzero":
+        x = x_raw / np.std(x_raw[x_raw != 0])
+    else:
+        raise ValueError(f"Unknown normalize='{normalize}'")
+
+    metrics = ["skewness", "rev_coeff", "kl_div", "hellinger"]
+    keys = metrics + ["active_frac"]
+    if exclude_zero_pairs:
+        keys += [m + "_all" for m in metrics]
+    out: dict[str, list] = {k: [] for k in keys}
+    scales = []
 
     for idx in i_values:
         idx = int(idx)
         if idx >= tau_max:
             break
+        scales.append(idx)
+        row = dict.fromkeys(keys, np.nan)  # stays NaN if this lag fails
         try:
-            skewness.append(increment_skewness(x, idx))
-            rev_coeff.append(lawrance_coefficient(x, idx))
-            kl_div.append(kl_divergence_conditioned(x, idx))
-            hell, asym = copula_hellinger_distance(x, idx, intermittent=intermittent)
-            hellinger.append(hell)
-            asym_muller.append(asym)
-        except Exception:  # Degenerate lags
-            skewness.append(np.nan)
-            rev_coeff.append(np.nan)
-            kl_div.append(np.nan)
-            hellinger.append(np.nan)
-            asym_muller.append(np.nan)
+            act = active_pairs(x_raw, idx)          # zeros of the raw signal
+            f_a = act.mean()
+            x0, x1 = x[:-idx], x[idx:]
+            # One set of jittered pseudo-observations for both pair selections,
+            # so that "hellinger" and "hellinger_all" differ only by the pairs used.
+            u1, u2 = _pseudo_observations(x_raw, idx, intermittent, EPS_SCALE_SI)
 
-    return {
-        "scales": np.asarray(i_values),  # Lag units
-        "skewness": np.asarray(skewness),
-        "rev_coeff": np.asarray(rev_coeff),
-        "kl_div": np.asarray(kl_div),
-        "hellinger": np.asarray(hellinger),
-        "asym_muller": np.asarray(asym_muller),
-    }
+            # All pairs (identical to the library estimators with SI settings)
+            s3_all = float(np.mean((x1 - x0) ** 3))
+            all_pairs = {
+                "skewness": s3_all,
+                "rev_coeff": lawrance_pairs(x0, x1),
+                "kl_div": kl_pairs(x0, x1, idx),
+                "hellinger": _hellinger_from_copulas(u1, u2, N_BINS_COPULA_SI),
+            }
+
+            if exclude_zero_pairs:
+                # Active pairs only; S3 average over active pairs is exact
+                # because zero-zero increments are 0.
+                main = {
+                    "skewness": s3_all / f_a,
+                    "rev_coeff": lawrance_pairs(x0[act], x1[act]),
+                    "kl_div": kl_pairs(x0[act], x1[act], idx),
+                    "hellinger": _hellinger_from_copulas(u1[act], u2[act], N_BINS_COPULA_SI),
+                }
+                main.update({m + "_all": v for m, v in all_pairs.items()})
+            else:
+                main = dict(all_pairs)
+                if s3_active_pairs:
+                    main["skewness"] = s3_all / f_a
+            main["active_frac"] = f_a
+            row.update(main)
+        except Exception:  # Degenerate lags
+            logger.debug("Lag %d failed; metrics set to NaN.", idx, exc_info=True)
+        for k in keys:
+            out[k].append(row[k])
+
+    return {"scales": np.asarray(scales), **{k: np.asarray(v) for k, v in out.items()}}
 
 
 # ---------------------------------------------------------------------------
@@ -387,9 +558,14 @@ def analyse_run(
     analysis_vars: list[str],
     int_scale: float | None = None,
     log_grid: bool = False,
+    exclude_zero_pairs: bool = False,
+    s3_active_pairs: bool = True,
+    normalize: str = "standard",
 ) -> dict[str, dict]:
     """
-    Normalise, and compute irreversibility metrics for one run.
+    Compute irreversibility metrics for one run. The raw series is passed to
+    `compute_scalewise_irrev`, which identifies zeros on it and normalizes
+    internally (see `normalize` there).
     If *int_scale* is provided (e.g. int_scale of w), it will be used for the lag grid; otherwise, it
     will be computed from the data for each variable separately.
 
@@ -400,8 +576,7 @@ def analyse_run(
     run_results: dict[str, dict] = {}
 
     for var in analysis_vars:
-        x = run[var].values
-        x = (x - x.mean()) / x.std()
+        x = run[var].values  # raw: do not demean here, zeros are identified on it
 
         if int_scale is None:
             _, _, var_int_scale, _ = acf_and_integral_scale(x, delta_t)
@@ -409,18 +584,26 @@ def analyse_run(
             var_int_scale = int_scale
 
         idx_integral = int(var_int_scale / delta_t)
-        tau_max = min(101 * idx_integral, len(x) // 3)
+        tm = 31 if exclude_zero_pairs else 101
+        tau_max = min(tm * idx_integral, len(x) // 3)
 
         run_results[var] = compute_scalewise_irrev(
             x, tau_max=tau_max, intermittent=True,
             log_grid=log_grid, idx_integral=idx_integral,
+            exclude_zero_pairs = exclude_zero_pairs,
+            s3_active_pairs = s3_active_pairs,
+            normalize=normalize,
         )
         run_results[var]["int_scale"] = var_int_scale
 
         if var in ("T", "PRCP"):
+            # Same settings as the original series, so the reference is comparable
             run_results[var + "_perm"] = compute_scalewise_irrev(
                 np.random.permutation(x), tau_max=tau_max, intermittent=True,
                 log_grid=log_grid, idx_integral=idx_integral,
+                exclude_zero_pairs=exclude_zero_pairs,
+                s3_active_pairs=s3_active_pairs,
+                normalize=normalize,
             )
             run_results[var + "_perm"]["int_scale"] = var_int_scale
 
@@ -440,6 +623,8 @@ def _process_single_run(
     load_run: Callable[[RunID], pd.DataFrame],
     log_grid: bool = False, 
     int_scale: float | None = None,
+    exclude_zero_pairs: bool = False,
+    s3_active_pairs: bool = True,
 ) -> tuple[RunID, dict[str, Any] | None]:
     """
     Load and analyse a single run.
@@ -463,6 +648,8 @@ def _process_single_run(
             analysis_vars=analysis_vars,
             int_scale=int_scale, 
             log_grid=log_grid,
+            exclude_zero_pairs = exclude_zero_pairs,
+            s3_active_pairs = s3_active_pairs,
         )
         result["run_id"] = run_id
     except Exception:
@@ -479,6 +666,8 @@ def irreversibility_analysis(
     n_workers: int | None = None,
     log_grid: bool = False,
     int_scales: dict[RunID, float] | None = None,
+    exclude_zero_pairs: bool = False,
+    s3_active_pairs: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Run the irreversibility analysis for a batch of runs in parallel.
@@ -508,7 +697,7 @@ def irreversibility_analysis(
     logger.info(f"Processing {len(run_ids)} runs with {n_jobs} workers.")
 
     raw_results = Parallel(n_jobs=n_jobs, verbose=10)(
-        delayed(_process_single_run)(run_id, delta_t, analysis_vars, load_run, log_grid, int_scales[run_id] if int_scales is not None else None)
+        delayed(_process_single_run)(run_id, delta_t, analysis_vars, load_run, log_grid, int_scales[run_id] if int_scales is not None else None,exclude_zero_pairs, s3_active_pairs)
         for run_id in run_ids
     )
 
